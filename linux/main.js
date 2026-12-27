@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Sona Ballpark for Linux: GTK 3, run with GJS. Copyright (C) 2026 Carol and Josh (jhdrummer3).
+// A baseball season with AI announcers and concession stands, for blind and sighted players.
+// The rules, sounds and pictures are shared with Windows and Android (in ../www).
+imports.gi.versions.Gtk = "3.0";
+imports.gi.versions.Gdk = "3.0";
+imports.gi.versions.Atk = "1.0";
+imports.gi.versions.Soup = "3.0";
+const { Gtk, Gdk, GLib, Gio, Atk, Soup } = imports.gi;
+const Cairo = imports.cairo;
+const System = imports.system;
+let Gst = null;
+try { imports.gi.versions.Gst = "1.0"; Gst = imports.gi.Gst; Gst.init(null); } catch (e) { Gst = null; }
+
+const APP_ID = "org.sona.Ballpark";
+const HERE = GLib.path_get_dirname(System.programPath || System.programInvocationName);
+const WWW = GLib.getenv("BP_WWW") || GLib.build_filenamev([HERE, "..", "www"]);
+const SILENT = !!GLib.getenv("BP_SILENT");            // tests: no speech, no sound
+const TEST_AUDIO = !!GLib.getenv("BP_TEST_AUDIO");    // tests: real announcer voices, but every sound goes to a silent output
+function readText(path) { const [, bytes] = GLib.file_get_contents(path); return new TextDecoder().decode(bytes); }
+const NS = (0, eval)(["baseball.js", "sounds.js", "draw.js"].map(f => readText(GLib.build_filenamev([WWW, f]))).join("\n;\n") + "\n;({ BB, SK, BPD })");
+const { BB, SK, BPD } = NS;
+const NAME = BB.NAME;
+
+// ---- Files -------------------------------------------------------------------------------------------
+const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), "sona-ballpark"]);
+const SAVE = GLib.build_filenamev([CONFIG_DIR, "save.json"]);
+const DATA_DIR = GLib.build_filenamev([GLib.get_user_data_dir(), "sona-ballpark"]);
+const VOICE_DIR = GLib.build_filenamev([DATA_DIR, "voices"]);
+const CACHE_DIR = GLib.build_filenamev([GLib.get_user_cache_dir(), "sona-ballpark"]);
+const SOUND_DIR = GLib.build_filenamev([CACHE_DIR, "sounds-" + BB.VERSION]);
+const CALLS_DIR = GLib.build_filenamev([CACHE_DIR, "calls"]);
+function loadSave() { try { return JSON.parse(readText(SAVE)); } catch (e) { return null; } }
+function writeSave(v) { try { GLib.mkdir_with_parents(CONFIG_DIR, 0o700); GLib.file_set_contents(SAVE + ".new", JSON.stringify(v)); GLib.rename(SAVE + ".new", SAVE); } catch (e) { /* not saved */ } }
+function screenReaderRunning() { try { const [, out] = GLib.spawn_command_line_sync("pgrep -f -i -c /linda-|orca"); return parseInt(new TextDecoder().decode(out), 10) > 0; } catch (e) { return false; } }
+
+const ROLES = [
+  { id: "pbp", name: "Play-by-play announcer", voice: "en_US-ryan-high", rate: 1.05 },
+  { id: "color", name: "Color commentator", voice: "en_US-joe-medium", rate: 1 },
+  { id: "pa", name: "Stadium announcer", voice: "en_US-hfc_male-medium", rate: 0.9 },
+  { id: "ump", name: "Umpire", voice: "en_US-joe-medium", rate: 1.15 },
+  { id: "vendor", name: "Vendors", voice: "en_US-kristin-medium", rate: 1.1 }
+];
+const PIPER_VOICES = [["en_US-ryan-high", "Ryan, United States"], ["en_US-joe-medium", "Joe, United States"], ["en_US-hfc_male-medium", "Hal, United States"], ["en_US-kristin-medium", "Kristin, United States"],
+  ["en_US-lessac-medium", "Lessac, United States"], ["en_US-amy-medium", "Amy, United States"], ["en_US-hfc_female-medium", "Faith, United States"], ["en_GB-alan-medium", "Alan, England"],
+  ["en_GB-northern_english_male-medium", "Northern English man"], ["en_GB-cori-high", "Cori, England"]];
+const DEFAULTS = { mode: "play", difficulty: "Normal", pace: "normal", speech: true, speakMenus: null, announcers: true, piper: true, voices: {}, callRate: 1, rate: 1,
+  sounds: true, volume: 85, crowd: true, crowdVolume: 45, music: true, pictures: true, large: false, contrast: false };
+function fill(s) {
+  s = s && typeof s === "object" ? s : {};
+  for (const k in DEFAULTS) if (!(k in s) || (typeof s[k] !== typeof DEFAULTS[k] && DEFAULTS[k] !== null)) s[k] = JSON.parse(JSON.stringify(DEFAULTS[k]));
+  for (const r of ROLES) if (!s.voices[r.id]) s.voices[r.id] = r.voice;
+  if (s.speakMenus === null) s.speakMenus = !screenReaderRunning();
+  return s;
+}
+
+// ---- The app voice (help and menus) -----------------------------------------------------------------------
+class Speaker {
+  constructor() {
+    this.pipe = null; this.proc = null; this.waiting = {}; this.next = 1;
+    if (SILENT || TEST_AUDIO) return;
+    try {
+      this.proc = Gio.Subprocess.new(["python3", GLib.build_filenamev([HERE, "speak_helper.py"])], Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE);
+      this.pipe = this.proc.get_stdin_pipe(); this.out = new Gio.DataInputStream({ base_stream: this.proc.get_stdout_pipe() }); this.listen();
+    } catch (e) { this.proc = null; }
+  }
+  listen() {
+    this.out.read_line_async(GLib.PRIORITY_DEFAULT, null, (s, r) => {
+      let line = null; try { [line] = s.read_line_finish_utf8(r); } catch (e) { line = null; }
+      if (line === null) { for (const k in this.waiting) this.waiting[k](); this.waiting = {}; return; }
+      const m = /^DONE (\d+)$/.exec(line); if (m && this.waiting[m[1]]) { const f = this.waiting[m[1]]; delete this.waiting[m[1]]; f(); }
+      this.listen();
+    });
+  }
+  send(line) { if (!this.pipe) return; try { this.pipe.write_all(new TextEncoder().encode(line + "\n"), null); } catch (e) { this.pipe = null; } }
+  say(text, urgent, rate) { this.send("SAY " + Math.round(175 * (rate || 1)) + " " + (urgent ? 1 : 0) + " " + String(text).replace(/\s+/g, " ")); }
+  read(text, rate) {
+    return new Promise(res => {
+      if (!this.pipe) { GLib.timeout_add(GLib.PRIORITY_DEFAULT, SILENT ? 10 : 400, () => { res(); return false; }); return; }
+      const id = String(this.next++); this.waiting[id] = res;
+      this.send("READ " + id + " " + Math.round(175 * (rate || 1)) + " " + String(text).replace(/\s+/g, " "));
+    });
+  }
+  stop() { this.send("STOP"); }
+  close() { this.stop(); if (this.proc) this.proc.force_exit(); }
+}
+
+// ---- Sounds: uncompressed WAV files, played with GStreamer ----------------------------------------------------
+class Sounds {
+  constructor(win) {
+    this.win = win; this.playing = new Set(); this.crowdBin = null; this.crowdLevel = 0; this.n = 0;
+    this.ok = Gst !== null && Gst.ElementFactory.find("playbin") !== null && !SILENT;
+    if (this.ok) { try { this.maker = Gio.Subprocess.new(["gjs", GLib.build_filenamev([HERE, "makesounds.js"]), SOUND_DIR, WWW], Gio.SubprocessFlags.NONE); } catch (e) { this.maker = null; } }
+  }
+  path(name) { return GLib.build_filenamev([SOUND_DIR, name + ".wav"]); }
+  has(name) { return GLib.file_test(this.path(name), GLib.FileTest.EXISTS); }
+  bin(path, vol) {
+    const pb = Gst.ElementFactory.make("playbin", null); if (!pb) return null;
+    pb.set_property("uri", GLib.filename_to_uri(path, null)); pb.set_property("volume", Math.max(0, Math.min(1.5, vol)));
+    if (TEST_AUDIO) { const sink = Gst.ElementFactory.make("fakesink", null); sink.set_property("sync", true); pb.set_property("audio-sink", sink); }
+    return pb;
+  }
+  start(path, vol, done) {
+    const pb = this.bin(path, vol); if (!pb) { if (done) done(); return null; }
+    const bus = pb.get_bus(); bus.add_signal_watch();
+    bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS || msg.type === Gst.MessageType.ERROR) { pb.set_state(Gst.State.NULL); bus.remove_signal_watch(); this.playing.delete(pb); if (done) done(); } });
+    this.playing.add(pb); pb.set_state(Gst.State.PLAYING);
+    return pb;
+  }
+  play(name, vol) {
+    const S = this.win.S; if (!this.ok || !S.sounds || this.playing.size > 14 || !this.has(name)) return;
+    this.start(this.path(name), (vol === undefined ? 1 : vol) * S.volume / 100);
+  }
+  music(name) { if (this.win.S.music) this.play(name, 0.9); }
+  // A pitch on its way: made fresh for each pitch, so its place and height are right.
+  pitch(p) {
+    this.pitchBin = null; this.pitchT0 = GLib.get_monotonic_time();
+    if (!this.ok || !this.win.S.sounds) return;
+    GLib.mkdir_with_parents(CACHE_DIR, 0o700);
+    const path = GLib.build_filenamev([CACHE_DIR, "pitch-" + (this.n++ % 3) + ".wav"]);
+    GLib.file_set_contents(path, SK.wavBytes(SK.pitchSound(p.pan, p.height, p.dur, p.start)));
+    this.pitchBin = this.start(path, this.win.S.volume / 100);
+  }
+  // Seconds since the pitch sound began, from the sound itself, so a swing is judged by what you heard.
+  pitchClock() {
+    const pb = this.pitchBin;
+    if (pb) { try { const [ok, pos] = pb.query_position(Gst.Format.TIME); if (ok && pos > 0) return pos / 1e9; } catch (e) { /* fall back */ } }
+    return (GLib.get_monotonic_time() - (this.pitchT0 || 0)) / 1e6;
+  }
+  meter(pos) {
+    if (!this.ok || !this.win.S.sounds) return;
+    const band = Math.round(pos * 8), path = GLib.build_filenamev([CACHE_DIR, "meter-" + band + ".wav"]);
+    if (!GLib.file_test(path, GLib.FileTest.EXISTS)) { GLib.mkdir_with_parents(CACHE_DIR, 0o700); GLib.file_set_contents(path, SK.wavBytes(SK.meterTone(band / 8))); }
+    this.start(path, this.win.S.volume / 100);
+  }
+  crowd(level) {
+    this.crowdLevel = level; if (!this.ok) return;
+    const vol = this.win.S.crowd && level > 0 ? level * this.win.S.crowdVolume / 40 : 0;
+    if (!this.crowdBin) {
+      if (vol <= 0) return;
+      if (!this.has("crowd")) { GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => { this.crowd(this.crowdLevel); return false; }); return; }
+      const pb = this.bin(this.path("crowd"), vol); if (!pb) return;
+      const bus = pb.get_bus(); bus.add_signal_watch();
+      bus.connect("message", (_b, msg) => { if (msg.type === Gst.MessageType.EOS) pb.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH, 0); });
+      this.crowdBin = pb; this.crowdBus = bus; pb.set_state(Gst.State.PLAYING);
+    }
+    this.crowdBin.set_property("volume", vol);
+  }
+  stopCrowd() { if (this.crowdBin) { this.crowdBin.set_state(Gst.State.NULL); this.crowdBus.remove_signal_watch(); this.crowdBin = null; } }
+  stopAll() { for (const pb of this.playing) pb.set_state(Gst.State.NULL); this.playing.clear(); this.stopCrowd(); if (this.maker) this.maker.force_exit(); }
+}
+
+// ---- The announcers: Piper AI voices, one for each job in the booth ---------------------------------------------------------
+const session = new Soup.Session({ timeout: 60, user_agent: "SonaBallpark/" + BB.VERSION });
+function download(url, path) {
+  return new Promise((resolve, reject) => {
+    const msg = Soup.Message.new("GET", url); if (!msg) { reject(new Error("bad address")); return; }
+    session.send_async(msg, GLib.PRIORITY_DEFAULT, null, (s, r) => {
+      let input; try { input = s.send_finish(r); } catch (e) { reject(e); return; }
+      if (msg.get_status() !== 200) { reject(new Error("HTTP " + msg.get_status())); return; }
+      const file = Gio.File.new_for_path(path + ".part"); let out;
+      try { out = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null); } catch (e) { reject(e); return; }
+      const step = () => input.read_bytes_async(262144, GLib.PRIORITY_DEFAULT, null, (i, rr) => {
+        let b; try { b = i.read_bytes_finish(rr); } catch (e) { reject(e); return; }
+        if (b.get_size() === 0) { try { out.close(null); input.close(null); file.move(Gio.File.new_for_path(path), Gio.FileCopyFlags.OVERWRITE, null, null); resolve(path); } catch (e) { reject(e); } return; }
+        try { out.write_bytes(b, null); } catch (e) { reject(e); return; }
+        step();
+      });
+      step();
+    });
+  });
+}
+function isPiper(path) { try { const [ok, out, err] = GLib.spawn_sync(null, [path, "--help"], null, GLib.SpawnFlags.SEARCH_PATH, null); const t = new TextDecoder().decode(out) + new TextDecoder().decode(err); return ok && /--model/.test(t) && /output[-_]file/.test(t); } catch (e) { return false; } }
+function findPiper() {
+  const env = GLib.getenv("BP_PIPER"); if (env && GLib.file_test(env, GLib.FileTest.IS_EXECUTABLE)) return env;
+  for (const own of [GLib.build_filenamev([DATA_DIR, "piper", "piper"]), GLib.build_filenamev([GLib.get_user_data_dir(), "talking-news", "piper", "piper"])]) if (GLib.file_test(own, GLib.FileTest.IS_EXECUTABLE) && isPiper(own)) return own;
+  const onPath = GLib.find_program_in_path("piper"); if (onPath && isPiper(onPath)) return onPath;
+  return null;
+}
+function voiceUrl(id) { const m = /^([a-z]{2})_([A-Z]{2})-(.+)-(x_low|low|medium|high)$/.exec(id || ""); return m ? "https://huggingface.co/rhasspy/piper-voices/resolve/main/" + m[1] + "/" + m[1] + "_" + m[2] + "/" + m[3] + "/" + m[4] + "/" + id + ".onnx" : null; }
+class Booth {
+  constructor(win) { this.win = win; this.piper = SILENT ? null : findPiper(); this.queue = []; this.playing = false; this.token = 0; this.cur = null; this.getting = {}; this.made = new Map(); this.spoken = 0; }
+  role(id) { return ROLES.find(r => r.id === id) || ROLES[0]; }
+  usePiper() { return !!this.piper && this.win.S.piper && !SILENT; }
+  model(voice) {
+    const m = GLib.build_filenamev([VOICE_DIR, voice + ".onnx"]);
+    if (GLib.file_test(m, GLib.FileTest.EXISTS) && GLib.file_test(m + ".json", GLib.FileTest.EXISTS)) return Promise.resolve(m);
+    if (this.getting[voice]) return this.getting[voice];
+    const url = voiceUrl(voice); if (!url) return Promise.reject(new Error("bad voice"));
+    GLib.mkdir_with_parents(VOICE_DIR, 0o755);
+    this.win.status("Downloading an announcer's voice, about 60 megabytes. This happens only once.");
+    this.getting[voice] = download(url + ".json", m + ".json").then(() => download(url, m)).then(() => { delete this.getting[voice]; return m; }, e => { delete this.getting[voice]; throw e; });
+    return this.getting[voice];
+  }
+  // Each line is kept as a WAV file, so calls like "Strike!" are said at once the next time.
+  synth(text, who) {
+    const voice = this.win.S.voices[who] || this.role(who).voice, rate = this.win.S.callRate * this.role(who).rate;
+    const key = GLib.compute_checksum_for_string(GLib.ChecksumType.SHA1, voice + "|" + rate + "|" + text, -1);
+    const out = GLib.build_filenamev([CALLS_DIR, key + ".wav"]);
+    if (GLib.file_test(out, GLib.FileTest.EXISTS)) return Promise.resolve(out);
+    if (this.made.has(key)) return this.made.get(key);
+    const p = this.model(voice).then(model => new Promise((res, rej) => {
+      GLib.mkdir_with_parents(CALLS_DIR, 0o700);
+      try {
+        const proc = Gio.Subprocess.new([this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"],
+          Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+        proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
+          try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
+          if (!pr.get_successful()) { rej(new Error("piper failed")); return; }
+          GLib.rename(out + ".part.wav", out);
+          const keep = GLib.getenv("BP_KEEP_WAV"); if (keep) { try { Gio.File.new_for_path(out).copy(Gio.File.new_for_path(GLib.build_filenamev([keep, who + "-" + Date.now() + ".wav"])), Gio.FileCopyFlags.OVERWRITE, null, null); } catch (e) { /* tests only */ } }
+          res(out);
+        });
+      } catch (e) { rej(e); }
+    })).finally(() => this.made.delete(key));
+    this.made.set(key, p);
+    return p;
+  }
+  add(text, who) { if (!this.win.S.announcers) { this.win.status(text); return; } this.queue.push({ text, who }); this.pump(); }
+  busy() { return this.playing || this.queue.length > 0; }
+  async pump() {
+    if (this.playing) return; this.playing = true; const my = this.token;
+    while (this.queue.length && my === this.token) {
+      const item = this.queue.shift(); this.win.status(item.text);
+      let said = false;
+      if (this.usePiper()) {
+        if (this.queue[0]) this.synth(this.queue[0].text, this.queue[0].who).catch(() => {});
+        try {
+          const path = await this.synth(item.text, item.who);
+          if (my !== this.token) break;
+          await new Promise(res => { if (!this.win.sounds.ok) { res(); return; } this.cur = this.win.sounds.start(path, Math.min(1.2, this.win.S.volume / 75), res); if (!this.cur) res(); });
+          said = true;
+        } catch (e) { if (TEST_AUDIO) log("announcer fell back: " + e); }
+      }
+      if (!said && my === this.token) await this.win.speaker.read(item.text, this.win.S.callRate * this.role(item.who).rate);
+      this.spoken++;
+    }
+    this.cur = null; this.playing = false;
+  }
+  stop() { this.token++; this.queue.length = 0; if (this.cur) { try { this.cur.set_state(Gst.State.NULL); } catch (e) { /* done */ } } this.cur = null; this.playing = false; this.win.speaker.stop(); }
+}
+
+// Cairo pen for the field picture.
+function cairoPen(cr) {
+  const set = c => cr.setSourceRGB(c[0], c[1], c[2]);
+  return {
+    rect(x, y, w, h, c) { set(c); cr.rectangle(x, y, w, h); cr.fill(); },
+    circle(x, y, r, c) { set(c); cr.newSubPath(); cr.arc(x, y, Math.max(0.5, r), 0, 2 * Math.PI); cr.fill(); },
+    ring(x, y, r, c, w) { set(c); cr.setLineWidth(w || 2); cr.newSubPath(); cr.arc(x, y, Math.max(0.5, r), 0, 2 * Math.PI); cr.stroke(); },
+    line(x1, y1, x2, y2, c, w) { set(c); cr.setLineWidth(w || 2); cr.setLineCap(Cairo.LineCap.ROUND); cr.moveTo(x1, y1); cr.lineTo(x2, y2); cr.stroke(); },
+    poly(pts, c) { set(c); cr.moveTo(pts[0][0], pts[0][1]); for (const p of pts.slice(1)) cr.lineTo(p[0], p[1]); cr.closePath(); cr.fill(); },
+    text(s, x, y, size, c, align) { set(c); cr.selectFontFace("Sans", Cairo.FontSlant.NORMAL, Cairo.FontWeight.BOLD); cr.setFontSize(Math.max(8, size)); const ext = cr.textExtents(s); cr.moveTo(align === "center" ? x - ext.width / 2 : x, y); cr.showText(s); }
+  };
+}
+
+// ---- The window ---------------------------------------------------------------------------------------------------
+class Win {
+  constructor(app) {
+    this.app = app;
+    const saved = loadSave(); this.firstRun = !saved;
+    this.S = fill(saved && saved.settings); this.season = BB.fixSeason(saved && saved.season);
+    this.speaker = new Speaker(); this.sounds = new Sounds(this); this.booth = new Booth(this);
+    this.game = null; this.timer = 0; this.seasonLength = 20;
+    this.win = new Gtk.ApplicationWindow({ application: app, title: NAME, default_width: 980, default_height: 860 });
+    this.css = new Gtk.CssProvider();
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), this.css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
+    const outer = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL });
+    this.stack = new Gtk.Stack({ vexpand: true });
+    this.statusLabel = new Gtk.Label({ label: "", wrap: true, xalign: 0, margin: 8, selectable: true, lines: 3, ellipsize: 3 });
+    this.statusLabel.get_style_context().add_class("status");
+    outer.pack_start(this.stack, true, true, 0); outer.pack_start(this.statusLabel, false, false, 0);
+    this.win.add(outer);
+    this.win.connect("key-press-event", (_w, ev) => this.onKey(ev));
+    this.win.connect("set-focus", (_w, widget) => this.onFocus(widget));
+    this.win.connect("delete-event", () => { this.quit(); return false; });
+    this.applyStyle();
+    this.homePage();
+    this.win.show_all();
+  }
+  persist() { writeSave({ settings: this.S, season: this.season }); }
+  status(t) { this.statusLabel.set_text(t); }
+  say(text, urgent) { if (!text) return; this.status(text); if (this.S.speech) this.speaker.say(text, urgent, this.S.rate); }
+  name(w, name, desc) { const acc = w.get_accessible(); if (acc) { if (name) Atk.Object.prototype.set_name.call(acc, name); if (desc) Atk.Object.prototype.set_description.call(acc, desc); } if (desc) w.set_tooltip_text(desc); return w; }
+  button(label, fn, desc) {
+    const b = Gtk.Button.new_with_mnemonic(label); b.get_child().set_line_wrap(true);
+    b.connect("clicked", () => { this.sounds.play("click", 0.4); fn(); });
+    return this.name(b, label.replace(/_(?!_)/g, "").replace(/__/g, "_"), desc);
+  }
+  label(text, cls, focusable) { const l = new Gtk.Label({ label: text, wrap: true, xalign: 0, selectable: !!focusable, can_focus: !!focusable }); if (cls) l.get_style_context().add_class(cls); if (focusable) this.name(l, text); return l; }
+  page(id, title, widgets, focus, back) {
+    const box = new Gtk.Box({ orientation: Gtk.Orientation.VERTICAL, spacing: 8, margin: 16 });
+    box.pack_start(this.label(title, "title"), false, false, 0);
+    for (const w of widgets) if (w) box.pack_start(w, false, false, 0);
+    const scroll = new Gtk.ScrolledWindow({ hscrollbar_policy: Gtk.PolicyType.NEVER }); scroll.add(box);
+    const old = this.stack.get_children();
+    this.stack.add_named(scroll, id + Date.now()); scroll.show_all(); this.stack.set_visible_child(scroll);
+    for (const c of old) this.stack.remove(c);
+    this.pageId = id; this.back = back || null; this.win.set_title(title + " - " + NAME);
+    if (focus) { this.quiet = true; focus.grab_focus(); this.quiet = false; }
+  }
+  onFocus(w) {
+    if (!w || this.quiet || !this.S.speech || !this.S.speakMenus || (this.booth && this.booth.busy())) return;
+    const acc = w.get_accessible(); let t = acc ? Atk.Object.prototype.get_name.call(acc) || "" : "";
+    if (w instanceof Gtk.CheckButton) t += w.get_active() ? ", on" : ", off";
+    if (w instanceof Gtk.ComboBoxText) t += ", " + (w.get_active_text() || "");
+    if (t) this.speaker.say(t, true, this.S.rate);
+  }
+  applyStyle() {
+    const size = this.S.large ? 24 : 17;
+    const colors = this.S.contrast
+      ? "window, scrolledwindow, viewport, box, label { background: #000; color: #fff; } button, combobox button { background: #000; color: #ffde00; border: 3px solid #ffde00; } button:focus { background: #ffde00; color: #000; } button label { background: transparent; color: inherit; }"
+      : "window, viewport { background: #f2f6f1; color: #13261a; } button { background: #fff; border: 2px solid #1f5f35; border-radius: 12px; } button:focus { background: #e6f4e9; outline: 4px solid #c2410c; } .status { background: #dcebdf; } .main { background: #1f5f35; } .main label { color: #fff; }";
+    this.css.load_from_data(`* { font-size: ${size}px; } .title { font-size: ${size + 10}px; font-weight: bold; } .money { font-size: ${size + 3}px; font-weight: bold; } button { padding: 8px; } ${colors}`);
+  }
+  check(label, on, fn) { const c = Gtk.CheckButton.new_with_mnemonic(label); c.set_active(!!on); this.name(c, label.replace(/_/g, "")); c.connect("toggled", () => { fn(c.get_active()); this.persist(); }); return c; }
+  choose(label, options, value, fn) {
+    const box = new Gtk.Box({ spacing: 8 }), combo = new Gtk.ComboBoxText(), l = Gtk.Label.new_with_mnemonic(label);
+    for (const [id, text] of options) combo.append(String(id), text);
+    if (!combo.set_active_id(String(value))) combo.set_active(0);
+    l.set_mnemonic_widget(combo); this.name(combo, label.replace(/_/g, "").replace(/:$/, ""));
+    combo.connect("changed", () => { fn(combo.get_active_id()); this.persist(); });
+    box.pack_start(l, false, false, 0); box.pack_start(combo, false, false, 0); return box;
+  }
+  // ---- Choosing a team
+  teamPage() {
+    const btns = BB.TEAMS.map(t => this.button(t.city + " " + t.name + ", home park " + t.park, () => {
+      this.season = BB.newSeason(t.id, this.seasonLength, (Date.now() & 0x7fffffff) || 1); this.persist(); this.sounds.play("organ_short");
+      this.homePage("Welcome to the " + t.city + " " + t.name + "! Your season starts now.");
+    }));
+    this.teamButtons = btns;
+    this.page("team", "Choose your team", [this.label("Welcome to Sona Ballpark! Pick the team you want to play for. All eight teams and their players are made up."),
+      this.choose("_Games in the season:", [[10, "10 games"], [20, "20 games"], [40, "40 games"], [81, "81 games, half a big-league season"]], this.seasonLength, v => { this.seasonLength = +v; })]
+      .concat(btns, [this.season ? this.button("_Back", () => this.homePage()) : null]), btns[0], this.season ? () => this.homePage() : null);
+    this.say("Welcome to Sona Ballpark! First, choose the team you want to play for. Use Tab to move and Enter to choose.", true);
+  }
+  // ---- Home
+  homePage(note) {
+    this.stopGame();
+    if (!this.season) { this.teamPage(); return; }
+    const s = this.season, me = s.teams[s.myTeam], rec = s.standings[s.myTeam], m = BB.todaysGame(s), over = BB.seasonOver(s);
+    const opp = m ? s.teams[m.home === s.myTeam ? m.away : m.home] : null;
+    const next = over ? "The season is over. Start a new season whenever you like." : "Game " + (s.played + 1) + " of " + s.schedule.length + ": " + (m.home === s.myTeam ? "the " + opp.city + " " + opp.name + " visit " + me.park + "." : "at the " + opp.city + " " + opp.name + ", " + opp.park + ".");
+    const play = over ? null : this.button("_1. Play ball: you bat and pitch", () => this.startGame("play"), "Key 1");
+    if (play) play.get_style_context().add_class("main");
+    const items = [this.label(rec.w + " wins and " + rec.l + " losses. " + BB.dollars(s.money) + " for snacks.", "money", true), this.label(next, "", true), play,
+      over ? null : this.button("_2. Manage this game: you run the team, the announcers call it", () => this.startGame("manage"), "Key 2"),
+      this.button("_3. Standings", () => this.listPage("Standings", BB.standings(s).concat(["", BB.snackText(s)])), "Key 3"),
+      this.button("_4. My team's stats", () => this.listPage("My team's stats", BB.teamStats(s, s.myTeam)), "Key 4"),
+      this.button("_5. League leaders", () => this.listPage("League leaders", BB.leaders(s)), "Key 5"),
+      this.button("_6. Settings", () => this.settingsPage(), "Key 6"), this.button("_Help", () => this.helpPage(), "F1"),
+      this.button("Start a _new season", () => this.teamPage()), this.button("_Quit", () => this.quit())];
+    this.page("home", BB.teamName(me), items, play || items[3], null);
+    this.say((note ? note + " " : "") + BB.teamName(me) + ". " + rec.w + " wins, " + rec.l + " losses. " + next + (over ? "" : " Press 1 to play ball, or 2 to manage."), true);
+  }
+  listPage(title, lines, back) {
+    const b = this.button("_Back", back || (() => this.homePage()));
+    this.page("list", title, lines.map(l => this.label(l || " ", "", !!l)).concat([b]), b, back || (() => this.homePage()));
+    this.say(title + ". " + lines.slice(0, 2).join(" ") + " Press Shift Tab to read on.", true);
+  }
+  // ---- The game
+  startGame(mode) {
+    this.speaker.stop(); this.booth.stop();
+    this.game = BB.newGame(this.season, { mode, difficulty: this.S.difficulty, pace: this.S.pace, seed: (Date.now() & 0x7fffffff) || 1 });
+    this.gamePage();
+    this.run(BB.gameStart(this.game));
+    this.last = GLib.get_monotonic_time();
+    if (!this.timer) this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => this.tick());
+  }
+  gamePage() {
+    const g = this.game;
+    const da = new Gtk.DrawingArea({ height_request: 520, hexpand: true, can_focus: true });
+    this.name(da, "The ballpark: the field, the bases and the scoreboard. Everything on it is also spoken. Space is the main action.");
+    da.connect("draw", (_w, cr) => { if (this.game === g && this.S.pictures) BPD.field(cairoPen(cr), g, da.get_allocated_width(), da.get_allocated_height(), this.S.contrast); cr.$dispose(); return false; });
+    const flow = new Gtk.FlowBox({ selection_mode: Gtk.SelectionMode.NONE, max_children_per_line: 6, min_children_per_line: 3, homogeneous: true });
+    this.gameButtons = BB.gameButtons(g).map((def, i) => { const b = new Gtk.Button({ label: def.label }); b.get_child().set_line_wrap(true); b.connect("clicked", () => this.act(i)); this.name(b, def.label); flow.add(b); return b; });
+    const row = new Gtk.Box({ spacing: 8, homogeneous: true });
+    row.pack_start(this.button("_Concession stand (C)", () => this.standPage(), "Key C"), true, true, 0);
+    row.pack_start(this.button("Bo_x score (X)", () => this.listPage("Box score", BB.boxScore(this.game), () => this.backToGame()), "Key X"), true, true, 0);
+    row.pack_start(this.button("_Leave the game (Escape)", () => this.leaveGame(), "Key Escape"), true, true, 0);
+    this.page("game", BB.teamName(g.away.team) + " at " + BB.teamName(g.home.team), [this.S.pictures ? da : null, flow, row], this.gameButtons[0], () => this.leaveGame());
+    this.area = da; this.btnLabels = [];
+  }
+  backToGame() { this.gamePage(); this.last = GLib.get_monotonic_time(); if (!this.timer) this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => this.tick()); this.say("Back to the game.", true); }
+  act(i) { const def = BB.gameButtons(this.game)[i]; if (def) this.key(def.action); }
+  key(action) {
+    const g = this.game; if (!g) return;
+    let at;
+    if (g.flight && (action === "swing" || action === "power")) at = g.t - g.flight.t + this.sounds.pitchClock();
+    this.run(BB.gameKey(g, action, at));
+  }
+  tick() {
+    const g = this.game; if (!g) { this.timer = 0; return false; }
+    const now = GLib.get_monotonic_time(), dt = Math.min(0.2, (now - this.last) / 1e6); this.last = now;
+    this.run(BB.gameTick(g, dt * (this.fastForward || 1), this.booth.busy()));
+    return true;
+  }
+  run(evs) {
+    for (const e of evs) {
+      if (e.sound) this.sounds.play(e.sound, e.vol);
+      if (e.pitch) this.sounds.pitch(e.pitch);
+      if (e.meter !== undefined) this.sounds.meter(e.meter);
+      if (e.crowd !== undefined) this.sounds.crowd(e.crowd);
+      if (e.music) this.sounds.music(e.music);
+      if (e.say) { if (e.who === "help") this.say(e.say, e.urgent); else this.booth.add(e.say, e.who); }
+    }
+    const g = this.game; if (!g || this.pageId !== "game") return;
+    BB.gameButtons(g).forEach((def, i) => { const b = this.gameButtons[i]; if (b && b.get_label() !== def.label) { b.set_label(def.label); this.name(b, def.label); } });
+    if (this.area) this.area.queue_draw();
+    if (g.over && !g.shown) { g.shown = true; this.persist(); GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => { if (this.game === g) this.finalPage(); return false; }); }
+  }
+  stopGame() { if (this.timer) GLib.source_remove(this.timer); this.timer = 0; this.booth.stop(); this.sounds.crowd(0); }
+  leaveGame() { const g = this.game; this.stopGame(); this.game = null; this.homePage(g && !g.over ? "You left the game. It will be played again next time." : undefined); }
+  finalPage() {
+    const g = this.game, s = this.season;
+    if (this.timer) { GLib.source_remove(this.timer); this.timer = 0; }
+    const next = BB.seasonOver(s) ? null : this.button("_Next game: play ball", () => this.startGame("play"));
+    if (next) next.get_style_context().add_class("main");
+    this.page("final", "Final: " + BB.scoreText(g), [this.label(BB.dollars(s.money) + " for snacks.", "money", true), next, this.button("Next game: _manage it", () => this.startGame("manage")), this.button("_Home", () => this.homePage()),
+      this.label("Box score", "title")].concat(BB.boxScore(g).map(l => this.label(l || " ", "", !!l))), next, () => this.homePage());
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 4000, () => { this.sounds.crowd(0); return false; });
+  }
+  // ---- The concession stand
+  standPage(note) {
+    if (this.timer) { GLib.source_remove(this.timer); this.timer = 0; }
+    const s = this.season;
+    const items = BB.STAND.map(it => this.button(it.short + ", " + BB.dollars(it.price), () => {
+      const r = BB.buySnack(s, this.game, it.id); this.persist();
+      if (r.ok) { this.sounds.play(r.sound); this.sounds.play("register", 0.5); }
+      this.standPage(r.say);
+    }));
+    this.standButtons = items;
+    const back = this.button("_Back to the game (Escape)", () => { if (this.game && !this.game.over) this.backToGame(); else this.homePage(); });
+    this.page("stand", "Concession stand", [this.label("You have " + BB.dollars(s.money) + ".", "money", true)].concat(items, [back]), items[0], () => back.clicked());
+    this.say((note ? note + " " : "Welcome to the concession stand! ") + "You have " + BB.dollars(s.money) + ". Hot dogs are 6 dollars, peanuts 4, soda 4. The game waits for you.", true);
+  }
+  // ---- Settings and help
+  settingsPage() {
+    const S = this.S;
+    const first = this.choose("_How hard:", [["Easy", "Easy: a slower ball and a wider swing"], ["Normal", "Normal"], ["Pro", "Pro: close to real big-league speed"]], S.difficulty, v => { S.difficulty = v; });
+    const piperNote = this.booth.piper ? null : this.label("The natural AI voices (Piper) are not installed, so your computer's voice calls the game. Run the Linux installer again to add them.", "", true);
+    this.page("settings", "Settings", [first,
+      this.choose("_Pace when you manage:", [["normal", "Every pitch called"], ["fast", "Faster: short calls"]], S.pace, v => { S.pace = v; }),
+      this.check("_Announcers call the game", S.announcers, v => { S.announcers = v; }), piperNote,
+      this.check("Use the natural AI _voices (Piper). They download the first time, about 60 MB each.", S.piper, v => { S.piper = v; })]
+      .concat(ROLES.map(r => this.choose(r.name + "'s voice:", PIPER_VOICES, S.voices[r.id], v => { S.voices[r.id] = v; this.booth.add("This is the " + r.name.toLowerCase() + ".", r.id); })),
+        [this.choose("Announcers' _speed:", [[0.85, "Slow"], [1, "Normal"], [1.15, "Fast"], [1.3, "Very fast"]], S.callRate, v => { S.callRate = +v; }),
+          this.check("Sound _effects", S.sounds, v => { S.sounds = v; }), this.choose("Sound v_olume:", [[50, "Quiet"], [70, "Medium"], [85, "Loud"], [100, "Loudest"]], S.volume, v => { S.volume = +v; this.sounds.play("glove"); }),
+          this.check("_Crowd noise", S.crowd, v => { S.crowd = v; }), this.choose("Crowd vol_ume:", [[25, "Quiet"], [45, "Medium"], [65, "Loud"]], S.crowdVolume, v => { S.crowdVolume = +v; }),
+          this.check("Ballpark _organ", S.music, v => { S.music = v; }),
+          this.check("App voice reads _help and menus (turn off if your screen reader does)", S.speech, v => { S.speech = v; if (!v) this.speaker.stop(); }),
+          this.check("Read _buttons aloud as I move", S.speakMenus, v => { S.speakMenus = v; }),
+          this.check("Show the field _picture", S.pictures, v => { S.pictures = v; }), this.check("_Large text", S.large, v => { S.large = v; this.applyStyle(); }), this.check("High con_trast", S.contrast, v => { S.contrast = v; this.applyStyle(); }),
+          this.button("_Back", () => this.homePage())]), first, () => this.homePage());
+    this.say("Settings. Changes are saved by themselves.", true);
+  }
+  helpPage() {
+    const back = this.game && !this.game.over ? () => this.backToGame() : () => this.homePage();
+    const b = this.button("_Back", back);
+    this.page("help", "Help", BB.HELP_TEXT.split("\n\n").map(t => this.label(t, "", true)).concat([this.label("Sounds: " + Object.keys(SK.GUIDE).map(k => SK.GUIDE[k]).join("; ") + ".", "", true), b]), b, back);
+    this.say("Help. Press Shift Tab to read it, or Escape to go back.", true);
+  }
+  // ---- Keys
+  onKey(ev) {
+    const name = Gdk.keyval_name(ev.get_keyval()[1]) || "", S = this.S, shift = !!(ev.get_state()[1] & Gdk.ModifierType.SHIFT_MASK);
+    if (name === "F1") { this.helpPage(); return true; }
+    if (name === "F2") { S.speech = !S.speech; this.persist(); this.speaker.say(S.speech ? "App voice on." : "App voice off.", true, S.rate); return true; }
+    if (name === "F3") { S.sounds = !S.sounds; this.persist(); this.say(S.sounds ? "Sounds on." : "Sounds off.", true); return true; }
+    if (name === "F4") { S.crowd = !S.crowd; this.persist(); this.sounds.crowd(S.crowd ? 0.55 : 0); this.say(S.crowd ? "Crowd on." : "Crowd off.", true); return true; }
+    if (name === "Escape") { if (this.back) this.back(); return true; }
+    if (ev.get_state()[1] & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK)) return false;
+    const k = name.length === 1 ? name.toLowerCase() : name;
+    const s = this.season;
+    if (this.pageId === "home" && s) {
+      const map = { "1": () => BB.todaysGame(s) && this.startGame("play"), "2": () => BB.todaysGame(s) && this.startGame("manage"), "3": () => this.listPage("Standings", BB.standings(s).concat(["", BB.snackText(s)])),
+        "4": () => this.listPage("My team's stats", BB.teamStats(s, s.myTeam)), "5": () => this.listPage("League leaders", BB.leaders(s)), "6": () => this.settingsPage() };
+      if (map[k]) { map[k](); return true; } return false;
+    }
+    const g = this.game; if (this.pageId !== "game" || !g) return false;
+    const batting = g.mode === "play" && BB.myBatting(g), pitching = g.mode === "play" && !BB.myBatting(g);
+    let a = null;
+    if (k === "space" || k === "Return" || k === "KP_Enter") a = batting ? (shift ? "power" : "swing") : pitching ? "space" : "go";
+    else if ((k === "Shift_L" || k === "Shift_R") && batting) a = "power";
+    else if (pitching && /^[1-4]$/.test(k)) a = "pitch" + k;
+    else if (pitching && /^KP_[1-9]$/.test(k)) a = "zone" + k.slice(3);
+    else if (pitching && /^KP_(Up|Down|Left|Right|Home|End|Page_Up|Page_Down|Begin)$/.test(k)) a = "zone" + { KP_End: 1, KP_Down: 2, KP_Page_Down: 3, KP_Left: 4, KP_Begin: 5, KP_Right: 6, KP_Home: 7, KP_Up: 8, KP_Page_Up: 9 }[k];
+    else if (pitching && /^(Up|Down|Left|Right)$/.test(k)) a = k.toLowerCase();
+    else if (k === "c") { this.standPage(); return true; }
+    else if (k === "x") { this.listPage("Box score", BB.boxScore(g), () => this.backToGame()); return true; }
+    else a = { t: "steal", b: "bunt", k: "take", w: "walk", p: "change", s: "situation", o: "count", n: "pitchinfo" }[k] || null;
+    if (a) { this.key(a); return true; }
+    return false;
+  }
+  quit() { this.stopGame(); this.sounds.stopAll(); this.speaker.close(); this.persist(); this.win.destroy(); }
+}
+
+// A check for tests: a team, a game managed to the end, the stand, and every page.
+async function selfTest(w) {
+  const must = (ok, what) => { if (!ok) throw new Error(what); };
+  const pause = ms => new Promise(r => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { r(); return false; }));
+  const shots = GLib.getenv("BP_SHOTS");
+  const shot = async name => { if (!shots) return; await pause(300); while (Gtk.events_pending()) Gtk.main_iteration(); const gw = w.win.get_window(), pb = Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()); if (pb) pb.savev(GLib.build_filenamev([shots, name + ".png"]), "png", [], []); };
+  w.teamPage(); w.teamButtons[0].clicked(); must(w.season && w.season.myTeam === "otters", "team");
+  await shot("l1-home");
+  w.S.pace = "fast";
+  const calls = parseInt(GLib.getenv("BP_SELFTEST_CALLS") || "0", 10);
+  w.startGame("manage"); await pause(800); await shot("l2-game");
+  w.standPage(); w.standButtons[0].clicked(); must(w.season.money === 34 && w.season.snacks.hotdog === 1, "hot dog bought");
+  w.backToGame();
+  if (calls) {
+    // Real announcers: wait until this many lines were spoken, then move on.
+    for (let i = 0; i < 2400 && w.booth.spoken < calls; i++) await pause(50);
+    w.fastForward = 1;
+  }
+  w.booth.stop();
+  const g = w.game; let n = 0;
+  while (!g.over && n++ < 60000) w.run(BB.gameTick(g, 0.5, false));
+  must(g.over, "the game ended"); await pause(1800); must(w.pageId === "final", "final page " + w.pageId); await shot("l3-final");
+  w.listPage("Standings", BB.standings(w.season)); w.settingsPage(); w.helpPage(); w.homePage();
+  must(GLib.file_test(SAVE, GLib.FileTest.EXISTS), "saved");
+  for (let i = 0; i < 100 && !GLib.file_test(GLib.build_filenamev([SOUND_DIR, "register.wav"]), GLib.FileTest.EXISTS) && !SILENT; i++) await pause(100);
+  print("SELFTEST OK played " + w.season.played + ", " + BB.standings(w.season)[0]);
+  w.quit();
+}
+const app = new Gtk.Application({ application_id: APP_ID, flags: Gio.ApplicationFlags.FLAGS_NONE });
+let main = null;
+app.connect("activate", () => {
+  if (main) { main.win.present(); return; }
+  main = new Win(app);
+  if (GLib.getenv("BP_SELFTEST")) GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => { selfTest(main).catch(e => { print("SELFTEST FAILED " + e + "\n" + e.stack); main.quit(); }); return false; });
+});
+app.run([System.programInvocationName].concat(ARGV));

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Sona Ballpark
+Comment=A baseball season with AI announcers and concession stands. Accessible for blind and sighted players.
+Exec=sona-ballpark
+Icon=org.sona.Ballpark
+Terminal=false
+Categories=Game;SportsGame;
+Keywords=baseball;sports;game;announcer;accessible;audio game;
