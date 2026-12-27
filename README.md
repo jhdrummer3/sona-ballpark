@@ -3,6 +3,13 @@
 A full baseball season with AI announcers, real baseball rules and stats, and concession
 stands. Made for blind and sighted players alike. For Windows, Linux and Android.
 
+## A tutorial first
+
+Before your first game, your hitting coach offers a tutorial in the batting cage: the sound of
+a pitch, how to hear high and low, left and right, batting practice with real timing, letting a
+bad pitch go, the power swing, pitching with the meter, the manager keys and the concession
+stand. Every step waits for you. It is on the home screen any time (key 7).
+
 ## Two ways to play
 
 - **Play ball.** You bat and pitch every pitch yourself.
@@ -58,7 +65,7 @@ stands. Made for blind and sighted players alike. For Windows, Linux and Android
 
 ## Keys
 
-- Home: 1 play ball, 2 manage, 3 standings, 4 my team's stats, 5 league leaders, 6 settings.
+- Home: 1 play ball, 2 manage, 3 standings, 4 my team's stats, 5 league leaders, 6 settings, 7 tutorial.
 - Anywhere: F1 help, F2 app voice, F3 sounds, F4 crowd, Escape back.
 
 ## Install

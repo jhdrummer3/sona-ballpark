@@ -12,7 +12,7 @@
 //         { crowd: level }     { music: name }
 "use strict";
 var BB = (function () {
-var VERSION = "1.0.0";
+var VERSION = "1.1.0";
 var NAME = "Sona Ballpark";
 
 // ---- Random numbers (the same seed gives the same game, for tests) --------------------------------------
@@ -804,6 +804,116 @@ function snackText(s) {
   return list.length ? "This season you have eaten: " + list.map(function (k) { return s.snacks[k] + " " + standItem(k).short.toLowerCase(); }).join(", ") + "." : "No snacks yet this season.";
 }
 
+
+// ---- The tutorial: your coach teaches you in the batting cage, before your first game ---------------------------
+// Steps: say (wait for Space), demo (play sounds, then Space), bat (practice swings), take (let a ball go),
+// power (a power swing), pitch (choose, aim, meter), key (a manager key).
+var TUTORIAL = [
+  { type: "say", say: "Welcome to the batting cage! I'm your hitting coach. I'll show you how to play by ear before you head into the stadium. Headphones help: the ball moves from left to right. Press Space when you're ready." },
+  { type: "demo", say: "First, listen to one pitch. You hear the pitcher's windup, then the whoosh of the ball coming at you. The ball reaches you right when the whoosh ends. Press Space to go on, or R to hear it again.", pitches: [[0, 0]] },
+  { type: "demo", say: "The tone of the whoosh tells you how high the pitch is. Here's a high pitch, then a low one. Press Space to go on, or R to hear them again.", pitches: [[0, 0.8], [0, -0.8]] },
+  { type: "demo", say: "Where the sound is tells you left and right. Here's one on your left side, then one on your right. Press Space to go on, or R to hear them again.", pitches: [[-0.8, 0], [0.8, 0]] },
+  { type: "bat", say: "Batting practice! Press Space to swing right as the whoosh ends. I'll tell you if you're early or late. Get three good hits.", goal: 3 },
+  { type: "take", say: "Good hitters don't swing at bad pitches. This next one will be way off the plate, and high. Don't swing: just let it go." },
+  { type: "power", say: "Shift is a power swing: more home runs, but harder to time. Press Shift as the whoosh ends." },
+  { type: "pitch", say: "Now you pitch. First, choose a pitch with the number keys: 1 is the fastball, 2, 3 and 4 are breaking balls and the changeup. Press 2.", want: "pitch2" },
+  { type: "pitch", say: "Next, aim with the arrow keys. The middle of the strike zone is where you start. Press the Up arrow to aim high.", want: "up" },
+  { type: "pitch", say: "Last, the meter. Press Space to start it. Its tone rises and falls. Press Space again right at the top of the tone for a perfect pitch.", want: "meter" },
+  { type: "key", say: "When your team is batting, you can play manager too: T sends the runner to steal, B bunts, and K takes a pitch. In the field, W is an intentional walk and P changes pitchers. Press T.", want: "steal" },
+  { type: "key", say: "S tells you the situation: the inning, the outs, the runners and the score. O tells you the count. Press S.", want: "situation" },
+  { type: "key", say: "Hungry? Press C any time in a game for the concession stand: hot dogs, peanuts, soda and more. X shows the box score. Press C.", want: "stand" },
+  { type: "done", say: "That's it! In the game: listen for the windup and the whoosh, swing as it ends, and let the bad ones go. Choose Play ball to bat and pitch yourself, or Manage to run the team. F1 has every key. Play ball!" }
+];
+function newTutorial(s) { return { season: s, step: 0, t: 0, phase: "say", wait: 0, flight: null, meter: null, good: 0, tries: 0, over: false, rng: makeRng(Date.now() & 0x7fffffff), queue: [] }; }
+function tutorialStart(x) { x.step = 0; return tutStep(x); }
+function tutStep(x) {
+  var st = TUTORIAL[x.step], ev = [sayEv(st.say, "coach", true)];
+  x.phase = "listen"; x.wait = 0.5; x.good = 0; x.tries = 0; x.flight = null; x.meter = null;
+  if (st.type === "done") { x.over = true; x.season.tutorial = true; ev.push(sndEv("organ_short")); }
+  if (st.type === "demo") x.queue = st.pitches.slice();
+  return ev;
+}
+function tutPitch(x, pan, height, dur) {
+  dur = dur || 1.1;
+  x.flight = { t: 0, cross: 0.55 + dur, windup: 0.55, swung: false, swingAt: null, power: false, x: pan * 1.2, y: height, inZone: Math.abs(pan) < 0.6 && Math.abs(height) < 0.6 };
+  return [sndEv("windup", 0, 0.6), { pitch: { pan: pan, height: height, dur: dur, start: 0.55, speed: 80 } }];
+}
+function tutorialTick(x, dt, busy) {
+  var ev = [], st = TUTORIAL[x.step];
+  if (x.over) return ev;
+  x.t += dt;
+  if (x.flight) { x.flight.t += dt; if (x.flight.t >= x.flight.cross + 0.3) { var f = x.flight; x.flight = null; return tutLanded(x, f); } return ev; }
+  if (x.meter) { x.meter.t += dt; var mp = meterPos(x); if (Math.floor(mp * 8) !== x.meter.band) { x.meter.band = Math.floor(mp * 8); ev.push({ meter: mp }); } return ev; }
+  if (busy) return ev;
+  if (x.wait > 0) { x.wait -= dt; if (x.wait > 0) return ev; }
+  if (x.phase === "next") { x.step++; return tutStep(x); }
+  if (x.phase === "listen") {
+    x.phase = "wait";
+    if (st.type === "demo" && x.queue.length) { var q = x.queue.shift(); x.phase = "demo"; return tutPitch(x, q[0], q[1], 1.0); }
+    if (st.type === "bat") return tutPitch(x, x.rng.range(-0.3, 0.3), x.rng.range(-0.3, 0.3), 1.1);
+    if (st.type === "take") return tutPitch(x, 1.0, 0.95, 1.0);
+    if (st.type === "power") return tutPitch(x, 0, 0, 1.1);
+    return ev;
+  }
+  if (x.phase === "demo") { if (x.queue.length) { var q2 = x.queue.shift(); return tutPitch(x, q2[0], q2[1], 1.0); } x.phase = "wait"; }
+  return ev;
+}
+function tutLanded(x, f) {
+  var st = TUTORIAL[x.step], ev = [];
+  if (st.type === "demo") { ev.push(sndEv("glove")); if (!x.queue.length) x.phase = "wait"; else x.wait = 0.6; return ev; }
+  if (st.type === "take") {
+    if (f.swung) { x.phase = "listen"; x.wait = 0.8; return [sndEv("swish"), sndEv("glove"), sayEv("You swung! That one was way off the plate. Let it go this time.", "coach", true)]; }
+    x.phase = "next"; x.wait = 0.3; return [sndEv("glove"), sayEv("Ball! Good eye. That's how you earn a walk.", "coach", true)];
+  }
+  if (!f.swung) { ev.push(sndEv("glove")); x.phase = "listen"; x.wait = 0.6; return ev.concat([sayEv("You didn't swing. Press " + (st.type === "power" ? "Shift" : "Space") + " right as the whoosh ends.", "coach", true)]); }
+  var off = f.swingAt - f.cross, win = 0.16;
+  x.tries++;
+  if (st.type === "power" && !f.power) { x.phase = "listen"; x.wait = 0.6; return [sndEv("glove"), sayEv("That was a normal swing. Use Shift for the power swing.", "coach", true)]; }
+  if (Math.abs(off) <= win * (st.type === "power" ? 0.8 : 1)) {
+    x.good++;
+    ev.push(sndEv(st.type === "power" ? "bat_crush" : "bat_crack"), sndEv("cheer_small", 0, 0.5));
+    if (st.type === "power") { x.phase = "next"; x.wait = 0.3; return ev.concat([sayEv("Crushed it! That one's out of here!", "coach", true)]); }
+    if (x.good >= st.goal) { x.phase = "next"; x.wait = 0.3; return ev.concat([sayEv("That's three good hits! You've got it.", "coach", true)]); }
+    x.phase = "listen"; x.wait = 0.5; return ev.concat([sayEv(x.rng.pick(["Right on time! Base hit!", "Nice and smooth. That's a hit!", "Perfect timing!"]) + " " + x.good + " of " + st.goal + ".", "coach", true)]);
+  }
+  ev.push(sndEv(Math.abs(off) < win * 2 ? "bat_foul" : "swish"), sndEv("glove"));
+  x.phase = "listen"; x.wait = 0.5;
+  if (x.tries >= 10 && st.type === "bat") { x.phase = "next"; return ev.concat([sayEv("Good work. You'll get the timing with practice. Easy level in Settings gives you a slower ball.", "coach", true)]); }
+  return ev.concat([sayEv(off < 0 ? "A little early. Wait for the end of the whoosh." : "A little late. Swing a touch sooner.", "coach", true)]);
+}
+function tutorialKey(x, a, at) {
+  var st = TUTORIAL[x.step], ev = [];
+  if (x.over) return ev;
+  if (a === "repeat") { if (st.type === "demo") x.queue = st.pitches.slice(); x.phase = "listen"; x.wait = 0.3; return [sayEv(st.say, "coach", true)]; }
+  if ((a === "swing" || a === "power") && x.flight && (st.type === "bat" || st.type === "take" || st.type === "power")) {
+    var f = x.flight; if (f.swung) return ev;
+    f.swung = true; f.power = a === "power"; f.swingAt = at === undefined ? f.t : at - (x.t - f.t);
+    return [sndEv("swish", 0, 0.5)];
+  }
+  if (x.phase !== "wait") return ev;
+  if (st.type === "say" || st.type === "demo") { if (a === "space" || a === "go" || a === "swing") { x.phase = "next"; x.wait = 0.1; return [sndEv("click")]; } return ev; }
+  if (st.type === "pitch" && st.want === "meter") {
+    if (a !== "space" && a !== "swing") return [sayEv("Press Space to start the meter.", "coach", true)];
+    if (!x.meter) { x.meter = { t: 0, len: 1.0, band: -1 }; return [sndEv("click")]; }
+    var acc = 1 - Math.abs(meterPos(x) - 1); x.meter = null;
+    if (acc > 0.8) { x.phase = "next"; x.wait = 0.3; return [sndEv("glove"), sayEv("Strike! Right on the spot. Great pitch!", "coach", true)]; }
+    return [sndEv("glove"), sayEv(acc > 0.5 ? "Close. Press Space right at the top of the tone. Try again: Space starts the meter." : "Wild! Listen for the highest tone. Space starts the meter again.", "coach", true)];
+  }
+  if (st.type === "pitch" || st.type === "key") {
+    if (a === st.want) {
+      x.phase = "next"; x.wait = 0.3;
+      var ok = { pitch2: "That's your breaking ball.", up: "Aiming high.", steal: "And he's off! The runner steals.", situation: "Top of the first, nobody out, nobody on. It's tied at nothing.", stand: "Mmm, smell that grill. In a game, the stand opens right here." }[a] || "Good.";
+      return [sndEv(a === "stand" ? "sizzle" : "click"), sayEv(ok, "coach", true)];
+    }
+    if (/^(pitch[1-4]|up|down|left|right|steal|bunt|take|walk|change|situation|count|stand|box|space|swing)$/.test(a)) return [sayEv("Not that one. Listen again, or press R to repeat.", "coach", true)];
+  }
+  return ev;
+}
+function tutorialButtons(x) {
+  var st = TUTORIAL[x.step] || {};
+  return [{ action: st.type === "power" ? "power" : "swing", label: st.type === "pitch" && st.want === "meter" ? "Meter (Space)" : "Swing, or go on (Space)" }, { action: "power", label: "Power swing (Shift)" },
+    { action: "pitch2", label: "2: breaking ball" }, { action: "up", label: "Aim high (Up)" }, { action: "steal", label: "Steal (T)" }, { action: "situation", label: "Situation (S)" }, { action: "stand", label: "Concession stand (C)" }, { action: "repeat", label: "Repeat (R)" }];
+}
 var HELP_TEXT = [
   NAME + " " + VERSION + ": a full baseball season, called by AI announcers, with concession stands. Made for blind and sighted players. Use headphones if you can.",
   "Two ways to play. Play ball: you bat and pitch every pitch yourself. Manager: you run the team and listen while the announcers call the game. You can switch in Settings, or between games.",
@@ -812,6 +922,7 @@ var HELP_TEXT = [
   "Running the team: T steal, B bunt, K take a pitch, W intentional walk, P change pitchers. S says the situation, O the count. Space skips ahead.",
   "Concessions: press C any time for the concession stand. You start with 40 dollars. A win earns 10 dollars, a loss 4, and each of your home runs 2 more.",
   "The announcers: the play-by-play voice calls every pitch, the color voice adds stats and stories, the stadium announcer calls each batter, and the umpire calls balls and strikes. Vendors walk the aisles. On Linux and Windows they are Piper AI voices, downloaded the first time.",
+  "The tutorial on the home screen teaches every sound and key in the batting cage, with your coach. It is offered before your first game.",
   "Keys anywhere: F1 help, F2 app voice, F3 sounds, F4 crowd, Escape pause. Every key also has a button."
 ].join("\n\n");
 
@@ -820,6 +931,7 @@ return {
   makeRng: makeRng, newSeason: newSeason, fixSeason: fixSeason, todaysGame: todaysGame, seasonOver: seasonOver, newGame: newGame, gameStart: gameStart, gameTick: gameTick, gameKey: gameKey,
   gameStatus: gameStatus, gameButtons: gameButtons, boxScore: boxScore, lineScore: lineScore, standings: standings, teamStats: teamStats, leaders: leaders, snackText: snackText,
   buySnack: buySnack, standItem: standItem, quickGame: quickGame, teamName: teamName, findPlayer: findPlayer, batter: batter, pitcher: pitcher, bat: bat, fld: fld, myBatting: myBatting,
+  TUTORIAL: TUTORIAL, newTutorial: newTutorial, tutorialStart: tutorialStart, tutorialTick: tutorialTick, tutorialKey: tutorialKey, tutorialButtons: tutorialButtons,
   inZone: inZone, zoneSpot: zoneSpot, meterPos: meterPos, scoreText: scoreText, situation: situation, avg: avg, era: era, fmt3: fmt3, ip: ip, dollars: dollars
 };
 })();
