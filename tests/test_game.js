@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Carol and Josh (jhdrummer3).
 // Tests for the game rules (www/baseball.js). Run: node tests/test_game.js
 "use strict";
 const assert = require("assert"), BB = require("../www/baseball.js");

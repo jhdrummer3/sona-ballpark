@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Carol and Josh (jhdrummer3).
 # Builds the Linux download for a release: dist/SonaBallpark-Linux.tar.gz
 # and dist/SonaBallpark-Linux-Installer.sh.
 #   bash scripts/make-linux-download.sh [TAG]     (default: the newest tag)

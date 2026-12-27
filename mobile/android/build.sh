@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Carol and Josh (jhdrummer3).
 # Build Sona Ballpark for Android: cd mobile/android && nix-shell sdk.nix --run ./build.sh
 # Makes build/SonaBallpark.apk with the app from ../../www, signed with release.keystore.
 # Keep release.keystore and its password file safe (they are not in git):

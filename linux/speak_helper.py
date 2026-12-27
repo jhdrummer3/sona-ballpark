@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Carol and Josh (jhdrummer3).
 # Sona Ballpark: speaks for the Linux app with the voice chosen for all your apps
 # (app_voices.py: Speech Dispatcher, or eSpeak NG). Used for help messages, and
 # for the announcers when the Piper voices are not there.
