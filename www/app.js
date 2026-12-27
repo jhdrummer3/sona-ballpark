@@ -26,7 +26,8 @@ const ROLES = [
   { id: "color", name: "Color commentator", voice: "en_US-joe-medium", pitch: 0.9, rate: 1 },
   { id: "pa", name: "Stadium announcer", voice: "en_US-hfc_male-medium", pitch: 0.8, rate: 0.9 },
   { id: "ump", name: "Umpire", voice: "en_US-joe-medium", pitch: 0.75, rate: 1.15 },
-  { id: "vendor", name: "Vendors", voice: "en_US-kristin-medium", pitch: 1.15, rate: 1.1 }
+  { id: "vendor", name: "Vendors", voice: "en_US-kristin-medium", pitch: 1.15, rate: 1.1 },
+  { id: "coach", name: "Hitting coach (tutorial)", voice: "en_US-kristin-medium", pitch: 1, rate: 1 }
 ];
 const PIPER_VOICES = [["en_US-ryan-high", "Ryan, United States"], ["en_US-joe-medium", "Joe, United States"], ["en_US-hfc_male-medium", "Hal, United States"], ["en_US-kristin-medium", "Kristin, United States"],
   ["en_US-lessac-medium", "Lessac, United States"], ["en_US-amy-medium", "Amy, United States"], ["en_US-hfc_female-medium", "Faith, United States"], ["en_GB-alan-medium", "Alan, England"],
@@ -164,12 +165,13 @@ function homePage(note) {
   const m = BB.todaysGame(season), over = BB.seasonOver(season);
   const opp = m ? season.teams[m.home === season.myTeam ? m.away : m.home] : null;
   const next = over ? "The season is over. Start a new season whenever you like." : "Game " + (season.played + 1) + " of " + season.schedule.length + ": " + (m.home === season.myTeam ? "the " + opp.city + " " + opp.name + " visit " + me.park + "." : "at the " + opp.city + " " + opp.name + ", " + opp.park + ".");
-  const playB = over ? null : btn("1. Play ball: you bat and pitch", () => startGame("play"), "main", "1");
-  const manB = over ? null : btn("2. Manage this game: you run the team, the announcers call it", () => startGame("manage"), "", "2");
+  const playB = over ? null : btn("1. Play ball: you bat and pitch", () => beforeGame(() => startGame("play")), "main", "1");
+  const manB = over ? null : btn("2. Manage this game: you run the team, the announcers call it", () => beforeGame(() => startGame("manage")), "", "2");
   page("home", BB.teamName(me), [
     para(rec.w + " wins and " + rec.l + " losses. " + BB.dollars(season.money) + " for snacks.", "money"), para(next),
     playB, manB, btn("3. Standings", standingsPage, "", "3"), btn("4. My team's stats", () => listPage("My team's stats", BB.teamStats(season, season.myTeam)), "", "4"),
-    btn("5. League leaders", () => listPage("League leaders", BB.leaders(season)), "", "5"), btn("6. Settings", settingsPage, "", "6"), btn("Help", helpPage, "", "F1"),
+    btn("5. League leaders", () => listPage("League leaders", BB.leaders(season)), "", "5"), btn("6. Settings", settingsPage, "", "6"),
+    btn("7. Tutorial: learn to play in the batting cage, with your coach" + (season.tutorial ? "" : " (start here!)"), () => startTutorial(homePage), "", "7"), btn("Help", helpPage, "", "F1"),
     btn("Start a new season", teamPage), WINDOWS ? btn("Quit", () => host.call("quit", {})) : null
   ], playB || $("main").querySelector("button"));
   say((note ? note + " " : "") + BB.teamName(me) + ". " + rec.w + " wins, " + rec.l + " losses. " + next + (over ? "" : " Press 1 to play ball, or 2 to manage."), true);
@@ -182,7 +184,7 @@ function listPage(title, lines, back) {
 function standingsPage() { listPage("Standings", BB.standings(season).concat(["", BB.snackText(season)])); }
 
 // ---- The game ------------------------------------------------------------------------------------------------------------
-let game = null, timer = 0, lastT = 0, canvas = null, buttons = [];
+let game = null, tut = null, timer = 0, lastT = 0, canvas = null, buttons = [];
 function startGame(mode) {
   hush(); booth.stop();
   game = BB.newGame(season, { mode, difficulty: S.difficulty, pace: S.pace, seed: (Date.now() & 0x7fffffff) || 1 });
@@ -203,20 +205,38 @@ function gamePage() {
   refresh();
 }
 function gamePage2() { gamePage(); say("Back to the game.", true); }
-function act(i) { const def = BB.gameButtons(game)[i]; if (def) key(def.action); }
+function act(i) { const def = tut ? BB.tutorialButtons(tut)[i] : BB.gameButtons(game)[i]; if (def) key(def.action); }
 function key(action) {
-  if (!game) return;
+  const cur = game || tut; if (!cur) return;
   let at;
-  if (game.flight && (action === "swing" || action === "power")) {
+  if (cur.flight && (action === "swing" || action === "power")) {
     const a = ac; const sinceStart = a ? a.currentTime - pitchStart : (performance.now() / 1000 - pitchStart);
-    at = game.t - game.flight.t + sinceStart;   // when, on the pitch's own clock, you swung
+    at = cur.t - cur.flight.t + sinceStart;   // when, on the pitch's own clock, you swung
   }
-  run(BB.gameKey(game, action, at));
+  run(game ? BB.gameKey(game, action, at) : BB.tutorialKey(tut, action, at));
 }
 function tick() {
-  if (!game) return;
   const now = performance.now(), dt = Math.min(0.2, (now - lastT) / 1000); lastT = now;
-  run(BB.gameTick(game, dt, booth.busy()));
+  if (game) run(BB.gameTick(game, dt, booth.busy()));
+  else if (tut) run(BB.tutorialTick(tut, dt, booth.busy()));
+}
+// ---- The tutorial, offered before the first game ------------------------------------------------------------------
+function beforeGame(go) {
+  if (season.tutorial || season.skippedTutorial) { go(); return; }
+  const take = btn("Take the tutorial in the batting cage (about five minutes)", () => startTutorial(go), "main");
+  page("offer", "Before your first game", [para("Your hitting coach can teach you every sound and key in the batting cage before you head into the stadium. You can take it again any time from the home screen."),
+    take, btn("Skip it and go to the stadium", () => { season.skippedTutorial = true; persist(); go(); }), btn("Back", homePage)], take, homePage);
+  say("Before your first game: would you like the tutorial in the batting cage? It teaches every sound and key. Take the tutorial, or skip it and go to the stadium.", true);
+}
+function startTutorial(after) {
+  hush(); booth.stop(); game = null;
+  tut = BB.newTutorial(season); tut.after = after || homePage;
+  const row = el("div", { cls: "row" });
+  buttons = BB.tutorialButtons(tut).map((def, i) => { const b = el("button", { type: "button", on: () => act(i) }); b.appendChild(el("span", { text: def.label })); row.appendChild(b); return b; });
+  const leave = () => { stopGame(); tut = null; homePage(); };
+  page("tutorial", "Tutorial in the batting cage", [para("Listen to your coach and press the key they ask for. R repeats. Escape leaves the tutorial."), row, el("div", { cls: "row" }, [btn("Leave the tutorial (Escape)", leave)])], buttons[0], leave);
+  run(BB.tutorialStart(tut));
+  lastT = performance.now(); if (!timer) timer = setInterval(tick, 20);
 }
 function run(evs) {
   for (const e of evs) {
@@ -228,10 +248,12 @@ function run(evs) {
     if (e.say) { if (e.who === "help") say(e.say, e.urgent); else booth.add(e.say, e.who); }
   }
   refresh();
+  if (tut && tut.over && !tut.shown) { tut.shown = true; persist(); const t = tut; const wait = () => { if (tut !== t) return; if (booth.busy()) { setTimeout(wait, 300); return; } stopGame(); tut = null; t.after(); }; setTimeout(wait, 800); }
   if (game && game.over && !game.shown) { game.shown = true; persist(); setTimeout(() => { if (game && game.over) finalPage(); }, 1500); }
 }
 let drawn = 0;
 function refresh() {
+  if (tut && pageId === "tutorial") { BB.tutorialButtons(tut).forEach((def, i) => { const b = buttons[i]; if (b && b.textContent !== def.label) { b.textContent = ""; b.appendChild(el("span", { text: def.label })); } }); return; }
   if (!game || pageId !== "game") return;
   BB.gameButtons(game).forEach((def, i) => { const b = buttons[i]; if (b && b.textContent !== def.label) { b.textContent = ""; b.appendChild(el("span", { text: def.label })); } });
   if (canvas && S.pictures && performance.now() - drawn > 30) { drawn = performance.now(); BPD.field(BPD.canvasPen(canvas.getContext("2d")), game, canvas.width, canvas.height, S.contrast); }
@@ -303,7 +325,18 @@ document.addEventListener("keydown", ev => {
   if (ev.key === "Escape") { ev.preventDefault(); if (backFn) backFn(); return; }
   if (/^(SELECT|INPUT)$/.test(document.activeElement && document.activeElement.tagName) || ev.ctrlKey || ev.altKey || ev.metaKey) return;
   const k = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-  if (pageId === "home") { const map = { "1": () => BB.todaysGame(season) && startGame("play"), "2": () => BB.todaysGame(season) && startGame("manage"), "3": standingsPage, "5": () => listPage("League leaders", BB.leaders(season)), "6": settingsPage, "4": () => listPage("My team's stats", BB.teamStats(season, season.myTeam)) }; if (map[k]) { ev.preventDefault(); map[k](); } return; }
+  if (pageId === "home") { const map = { "7": () => startTutorial(homePage), "1": () => BB.todaysGame(season) && beforeGame(() => startGame("play")), "2": () => BB.todaysGame(season) && beforeGame(() => startGame("manage")), "3": standingsPage, "5": () => listPage("League leaders", BB.leaders(season)), "6": settingsPage, "4": () => listPage("My team's stats", BB.teamStats(season, season.myTeam)) }; if (map[k]) { ev.preventDefault(); map[k](); } return; }
+  if (pageId === "tutorial" && tut) {
+    let t = null;
+    if (ev.repeat) { ev.preventDefault(); return; }
+    if (k === " " || k === "Enter") t = ev.shiftKey ? "power" : "swing";
+    else if (ev.key === "Shift") t = "power";
+    else if (/^[1-4]$/.test(k)) t = "pitch" + k;
+    else if (/^Arrow/.test(ev.key)) t = ev.key.slice(5).toLowerCase();
+    else t = { t: "steal", b: "bunt", k: "take", w: "walk", p: "change", s: "situation", o: "count", c: "stand", x: "box", r: "repeat" }[k] || null;
+    if (t) { ev.preventDefault(); if (t === "swing" && TUT_MAIN()) t = TUT_MAIN(); key(t); }
+    return;
+  }
   if (pageId !== "game" || !game) return;
   const g = game, batting = g.mode === "play" && BB.myBatting(g), pitching = g.mode === "play" && !BB.myBatting(g);
   let a = null;
@@ -317,6 +350,8 @@ document.addEventListener("keydown", ev => {
   if (k === "x") { ev.preventDefault(); listPage("Box score", BB.boxScore(game), gamePage2); return; }
   if (a) { ev.preventDefault(); key(a); }
 });
+// In the tutorial, Space means "swing", "go on", or "the meter", whichever the step needs.
+function TUT_MAIN() { const st = tut && BB.TUTORIAL[tut.step]; if (!st) return null; if (st.type === "pitch" && st.want === "meter") return "space"; if (st.type === "say" || st.type === "demo") return tut.flight ? "swing" : "space"; return null; }
 window.appBack = () => { if (backFn) { backFn(); return true; } return false; };
 window.appPause = () => { if (game && timer && !game.over) standPage("The game is paused."); };
 
@@ -327,6 +362,16 @@ window.appSelfTest = async () => {
   const shot = async n => { if (host.call) { await wait(300); await host.call("shot", { name: n }).catch(() => {}); } };
   teamPage(); await shot("b1-team"); [...document.querySelectorAll("main button")].find(b => /Otters/.test(b.textContent)).click();
   must(season && season.myTeam === "otters", "team chosen"); await shot("b2-home");
+  beforeGame(() => {}); must(pageId === "offer", "the tutorial is offered before the first game");
+  startTutorial(homePage); await wait(200); await shot("b0-tutorial");
+  for (let i = 0; i < 20000 && tut && !tut.over; i++) {
+    const x = tut, st = BB.TUTORIAL[x.step];
+    if (x.flight && !x.flight.swung && (st.type === "bat" || st.type === "power") && x.flight.t >= x.flight.cross - 0.01) run(BB.tutorialKey(x, st.type === "power" ? "power" : "swing", x.t));
+    if (x.phase === "wait") { if (st.type === "say" || st.type === "demo") key("space"); else if (st.type === "pitch" && st.want === "meter") { if (!x.meter) key("space"); } else if (st.type === "pitch" || st.type === "key") key(st.want); }
+    if (x.meter && BB.meterPos(x) > 0.97) key("space");
+    run(BB.tutorialTick(x, 0.01, false)); if (i % 50 === 0) await wait(1);
+  }
+  must(season.tutorial === true, "tutorial finished"); await wait(1500); must(pageId === "home", "home after the tutorial " + pageId);
   S.pace = "fast"; startGame("manage"); await wait(1500); await shot("b3-game");
   standPage(); [...document.querySelectorAll("main button")].find(b => /^Hot dog/.test(b.textContent)).click();
   must(season.money === 34 && season.snacks.hotdog === 1, "bought a hot dog"); await shot("b4-stand");

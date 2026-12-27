@@ -98,4 +98,26 @@ test("buttons keep their number and place", () => {
   const n = BB.gameButtons(g).length; g.top = !g.top; assert.strictEqual(BB.gameButtons(g).length, n);
   g.mode = "manage"; assert.strictEqual(BB.gameButtons(g).length, n);
 });
+test("the tutorial: sounds, batting practice, taking a ball, pitching and the manager keys", () => {
+  const s = BB.newSeason("otters", 10, 4), x = BB.newTutorial(s);
+  let ev = BB.tutorialStart(x); assert(/batting cage/.test(ev[0].say));
+  let pitches = 0, early = false, guard = 0;
+  while (!x.over && guard++ < 40000) {
+    ev = BB.tutorialTick(x, 0.01, false);
+    pitches += ev.filter(e => e.pitch).length;
+    const st = BB.TUTORIAL[x.step];
+    if (x.flight && !x.flight.swung && (st.type === "bat" || st.type === "power")) {
+      if (st.type === "bat" && !early) { early = true; BB.tutorialKey(x, "swing", x.t - x.flight.t + 0.2); continue; }
+      if (x.flight.t >= x.flight.cross - 0.005) BB.tutorialKey(x, st.type === "power" ? "power" : "swing", x.t);
+    }
+    if (x.phase === "wait") {
+      if (st.type === "say" || st.type === "demo") BB.tutorialKey(x, "space");
+      else if (st.type === "pitch" && st.want === "meter") { if (!x.meter) BB.tutorialKey(x, "space"); }
+      else if (st.type === "pitch" || st.type === "key") BB.tutorialKey(x, st.want);
+    }
+    if (x.meter && BB.meterPos(x) > 0.97) BB.tutorialKey(x, "space");
+  }
+  assert(x.over && s.tutorial === true, "finished at step " + x.step);
+  assert(pitches >= 9, "pitches heard: " + pitches);
+});
 console.log(passed + " tests passed" + (process.exitCode ? ", some FAILED" : ""));
