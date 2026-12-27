@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Carol and Josh (jhdrummer3).
 # Sona Ballpark Linux installer. Download it from the GitHub release page, then run:
 #   bash SonaBallpark-Linux-Installer.sh
 # It downloads the newest SonaBallpark-Linux.tar.gz and installs Sona Ballpark for you,
