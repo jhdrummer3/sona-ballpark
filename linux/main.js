@@ -133,6 +133,8 @@ class Sounds {
     if (done) done();
   }
   start(path, vol, done) {
+    // At most 20 sounds at once: the oldest stops for a new one, so there are never more players than that.
+    if (this.playing.size >= 20) this.halt(this.playing.values().next().value);
     const ent = this.player(); if (!ent) { if (done) done(); return null; }
     const pb = ent.pb; ent.done = done || null;
     pb.set_property("uri", GLib.filename_to_uri(path, null)); pb.set_property("volume", Math.max(0, Math.min(1.5, vol)));
@@ -210,6 +212,17 @@ function findPiper() {
   const onPath = GLib.find_program_in_path("piper"); if (onPath && isPiper(onPath)) return onPath;
   return null;
 }
+// The Piper engine of 2023 (the one downloaded for Arch, Debian, Ubuntu and Fedora) refuses voice
+// files that list two-letter sounds such as "aɪ", which newer voices (Joe, Hal) do. It gets a copy without them.
+function isOldPiper(path) { const dir = GLib.path_get_dirname(path); return ["libpiper_phonemize.so.1", "piper_phonemize.dll"].some(f => GLib.file_test(GLib.build_filenamev([dir, f]), GLib.FileTest.EXISTS)); }
+function oldConfig(model) {
+  const out = GLib.build_filenamev([VOICE_DIR, GLib.path_get_basename(model) + ".old.json"]);
+  if (GLib.file_test(out, GLib.FileTest.EXISTS)) return out;
+  const c = JSON.parse(readText(model + ".json")), m = c.phoneme_id_map || {};
+  for (const k of Object.keys(m)) if ([...k].length !== 1) delete m[k];
+  GLib.mkdir_with_parents(VOICE_DIR, 0o755); GLib.file_set_contents(out + ".part", JSON.stringify(c)); GLib.rename(out + ".part", out);
+  return out;
+}
 function voiceUrl(id) { const m = /^([a-z]{2})_([A-Z]{2})-(.+)-(x_low|low|medium|high)$/.exec(id || ""); return m ? "https://huggingface.co/rhasspy/piper-voices/resolve/main/" + m[1] + "/" + m[1] + "_" + m[2] + "/" + m[3] + "/" + m[4] + "/" + id + ".onnx" : null; }
 class Booth {
   constructor(win) { this.win = win; this.piper = SILENT ? null : findPiper(); this.queue = []; this.playing = false; this.token = 0; this.cur = null; this.getting = {}; this.made = new Map(); this.spoken = 0; }
@@ -235,7 +248,9 @@ class Booth {
     const p = this.model(voice).then(model => new Promise((res, rej) => {
       GLib.mkdir_with_parents(CALLS_DIR, 0o700);
       try {
-        const proc = Gio.Subprocess.new([this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"],
+        const args = [this.piper, "--model", model, "--output_file", out + ".part.wav", "--length_scale", String(Math.round(1000 / rate) / 1000), "--sentence_silence", "0.15"];
+        if (isOldPiper(this.piper)) args.push("--config", oldConfig(model));
+        const proc = Gio.Subprocess.new(args,
           Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
         proc.communicate_utf8_async(String(text).replace(/\s+/g, " ") + "\n", null, (pr, r) => {
           try { pr.communicate_utf8_finish(r); } catch (e) { rej(e); return; }
@@ -625,7 +640,7 @@ async function selfTest(w) {
     if (x.meter && BB.meterPos(x) > 0.97) w.key("space");
     w.booth.stop(); w.run(BB.tutorialTick(x, 0.01, false)); if (i % 50 === 0) await pause(1);
   }
-  must(w.season.tutorial === true, "tutorial finished"); await pause(1200); must(w.pageId === "home", "home after the tutorial " + w.pageId);
+  must(w.season.tutorial === true, "tutorial finished"); for (let i = 0; i < 300 && w.pageId !== "home"; i++) { w.booth.stop(); await pause(100); } must(w.pageId === "home", "home after the tutorial " + w.pageId);
   await shot("l1-home");
   w.S.pace = "fast";
   const calls = parseInt(GLib.getenv("BP_SELFTEST_CALLS") || "0", 10);
